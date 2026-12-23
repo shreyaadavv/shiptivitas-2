@@ -51,7 +51,7 @@ const validateId = (id) => {
  * @param {any} priority
  */
 const validatePriority = (priority) => {
-  if (Number.isNaN(priority)) {
+  if (!Number.isInteger(priority) || priority < 1) {
     return {
       valid: false,
       messageObj: {
@@ -95,7 +95,7 @@ app.get('/api/v1/clients/:id', (req, res) => {
   const id = parseInt(req.params.id , 10);
   const { valid, messageObj } = validateId(id);
   if (!valid) {
-    res.status(400).send(messageObj);
+    return res.status(400).send(messageObj);
   }
   return res.status(200).send(db.prepare('select * from clients where id = ?').get(id));
 });
@@ -118,7 +118,7 @@ app.put('/api/v1/clients/:id', (req, res) => {
   const id = parseInt(req.params.id , 10);
   const { valid, messageObj } = validateId(id);
   if (!valid) {
-    res.status(400).send(messageObj);
+    return res.status(400).send(messageObj);
   }
 
   let { status, priority } = req.body;
@@ -127,7 +127,52 @@ app.put('/api/v1/clients/:id', (req, res) => {
 
   /* ---------- Update code below ----------*/
 
+  // 1. Check the input
+  const validStatuses = ['backlog', 'in-progress', 'complete'];
+  if (status !== undefined && !validStatuses.includes(status)) {
+    return res.status(400).send({
+      'message': 'Invalid status provided.',
+      'long_message': 'Status can only be one of the following: [backlog | in-progress | complete].',
+    });
+  }
+  if (priority !== undefined) {
+    const result = validatePriority(priority);
+    if (!result.valid) {
+      return res.status(400).send(result.messageObj);
+    }
+  }
 
+  const newStatus = status || client.status;
+  const statusChanged = newStatus !== client.status;
+
+  // 2. Only update if the column or the position is changing
+  if (statusChanged || priority !== undefined) {
+    // Cards of one column in order, without the moved card
+    const getLane = (laneStatus) => clients
+      .filter(c => c.status === laneStatus && c.id !== id)
+      .sort((a, b) => a.priority - b.priority);
+
+    // 3. Insert the card into its new column
+    const newLane = getLane(newStatus);
+    let position = newLane.length;
+    if (priority !== undefined) {
+      position = Math.min(priority - 1, newLane.length);
+    }
+    newLane.splice(position, 0, client);
+
+    // 4. Save the new order
+    const update = db.prepare('update clients set status = ?, priority = ? where id = ?');
+    const saveChanges = db.transaction(() => {
+      newLane.forEach((c, index) => update.run(newStatus, index + 1, c.id));
+      if (statusChanged) {
+        // Close the gap left in the old column
+        getLane(client.status).forEach((c, index) => update.run(client.status, index + 1, c.id));
+      }
+    });
+    saveChanges();
+
+    clients = db.prepare('select * from clients').all();
+  }
 
   return res.status(200).send(clients);
 });
